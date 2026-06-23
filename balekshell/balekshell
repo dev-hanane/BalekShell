@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+# ============================================================
+#  BalekShell — Couche de sécurité intelligente du terminal
+#  Auteur  : Ton Nom — Projet ENSET Mohammedia 2026
+#  Usage   : balekshell [options] [commande]
+# ============================================================
+
+# ── Codes d'erreur ──────────────────────────────────────────
+ERR_UNKNOWN_OPT=100
+ERR_MISSING_PARAM=101
+ERR_NOT_ROOT=102
+ERR_LOG_DIR=103
+ERR_COMPILE=104
+
+# ── Configuration par défaut ────────────────────────────────
+PROG_NAME="balekshell"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOG_DIR="/var/log/${PROG_NAME}"
+LOG_FILE="${LOG_DIR}/history.log"
+USE_FORK=false
+USE_THREAD=false
+USE_SUBSHELL=false
+CMD=""
+
+# ── Couleurs terminal ───────────────────────────────────────
+RED='\033[0;31m'
+YELLOW='\033[1;33m'
+GREEN='\033[0;32m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+# ============================================================
+#  LOGGING
+#  Redirige chaque message vers le terminal ET history.log
+#  Format : yyyy-mm-dd-hh-mm-ss : username : TYPE : message
+# ============================================================
+init_log() {
+    if [[ ! -d "$LOG_DIR" ]]; then
+        mkdir -p "$LOG_DIR" 2>/dev/null || {
+            echo -e "${RED}[ERREUR]${NC} Impossible de créer $LOG_DIR" >&2
+            echo -e "${YELLOW}[ASTUCE]${NC} Exécute : sudo mkdir -p $LOG_DIR && sudo chmod 777 $LOG_DIR" >&2
+            exit $ERR_LOG_DIR
+        }
+    fi
+}
+
+log() {
+    local type="$1"
+    shift
+    local msg="$*"
+    local ts
+    ts=$(date '+%Y-%m-%d-%H-%M-%S')
+    local user
+    user=$(whoami)
+    local raw_line="${ts} : ${user} : ${type} : ${msg}"
+
+    if [[ "$type" == "ERROR" ]]; then
+        echo -e "${RED}[ERREUR]${NC} $msg" >&2
+    elif [[ "$type" == "WARN" ]]; then
+        echo -e "${YELLOW}[ALERTE]${NC} $msg"
+    else
+        echo -e "${GREEN}[INFO]${NC}  $msg"
+    fi
+
+    echo "$raw_line" >> "$LOG_FILE" 2>/dev/null
+}
+
+# ============================================================
+#  AIDE — option -h
+# ============================================================
+show_help() {
+    echo -e "
+${BOLD}${CYAN}NOM${NC}
+    ${PROG_NAME} — couche de sécurité intelligente du terminal Linux
+
+${BOLD}${CYAN}SYNOPSIS${NC}
+    ${PROG_NAME} [OPTIONS] commande
+
+${BOLD}${CYAN}DESCRIPTION${NC}
+    BalekShell analyse chaque commande avant son exécution.
+    Il détecte les opérations dangereuses, avertit l'utilisateur
+    et propose des alternatives sécurisées.
+    Il peut aussi analyser l'historique des commandes Bash.
+
+${BOLD}${CYAN}OPTIONS${NC}
+    -h              Affiche cette aide et quitte
+    -f              Exécution via fork (création d'un sous-processus)
+    -t              Exécution via threads (programme C externe)
+    -s              Exécution dans un sous-shell isolé
+    -l <répertoire> Définit le répertoire de stockage des logs
+    -r              Réinitialise la configuration (admin uniquement)
+    -a              Analyse le fichier .bash_history
+
+${BOLD}${CYAN}PARAMÈTRE OBLIGATOIRE${NC}
+    commande        La commande shell à analyser et exécuter
+                    (non requis avec -h, -r, -a)
+
+${BOLD}${CYAN}CODES D'ERREUR${NC}
+    100  Option inconnue
+    101  Paramètre obligatoire manquant
+    102  Droits administrateur requis
+    103  Impossible de créer le répertoire de log
+    104  Erreur de compilation des programmes C
+
+${BOLD}${CYAN}EXEMPLES${NC}
+    ${PROG_NAME} \"ls -la\"
+    ${PROG_NAME} -h
+    ${PROG_NAME} -a
+    ${PROG_NAME} -f \"find /tmp -name '*.log'\"
+    ${PROG_NAME} -t \"grep -r motif /var/log\"
+    ${PROG_NAME} -s \"chmod 777 /etc\"
+    ${PROG_NAME} -l /tmp/meslogs \"rm -rf *\"
+    sudo ${PROG_NAME} -r
+
+${BOLD}${CYAN}FICHIER DE LOG${NC}
+    ${LOG_FILE}
+    Format : yyyy-mm-dd-hh-mm-ss : user : INFOS|ERROR : message
+
+${BOLD}${CYAN}AUTEUR${NC}
+    Projet Mini Shell — ENSET Mohammedia 2026
+"
+}
+
+# ============================================================
+#  GESTION D'ERREURS
+# ============================================================
+handle_error() {
+    local code="$1"
+    shift
+    log "ERROR" "$* (code d'erreur : $code)"
+    echo ""
+    show_help
+    exit "$code"
+}
+
+require_root() {
+    if [[ $EUID -ne 0 ]]; then
+        handle_error $ERR_NOT_ROOT "L'option -r nécessite les droits administrateur. Utilise : sudo ${PROG_NAME} -r"
+    fi
+}
+
+check_binaries() {
+    local missing=false
+    [[ ! -x "${SCRIPT_DIR}/fork_exec" ]]   && missing=true
+    [[ ! -x "${SCRIPT_DIR}/thread_exec" ]] && missing=true
+
+    if $missing; then
+        log "WARN" "Binaires C introuvables. Compilation en cours..."
+        if [[ -f "${SCRIPT_DIR}/Makefile" ]]; then
+            make -C "$SCRIPT_DIR" > /dev/null 2>&1 || {
+                handle_error $ERR_COMPILE "Échec de la compilation. Vérifie que gcc et make sont installés."
+            }
+            log "INFOS" "Compilation réussie."
+        else
+            handle_error $ERR_COMPILE "Makefile introuvable dans $SCRIPT_DIR"
+        fi
+    fi
+}
+
+# ============================================================
+#  RESTORE — option -r (admin uniquement)
+# ============================================================
+restore_defaults() {
+    require_root
+    log "INFOS" "Réinitialisation des paramètres par défaut..."
+    LOG_DIR="/var/log/${PROG_NAME}"
+    LOG_FILE="${LOG_DIR}/history.log"
+    init_log
+    log "INFOS" "Paramètres réinitialisés avec succès."
+    exit 0
+}
+
+# ============================================================
+#  ANALYSE HISTORIQUE — option -a
+# ============================================================
+run_analyze_history() {
+    source "${SCRIPT_DIR}/detect.sh"
+    log "INFOS" "=== Analyse du fichier .bash_history ==="
+    analyze_history
+    log "INFOS" "=== Fin de l'analyse de l'historique ==="
+    exit 0
+}
+
+# ============================================================
+#  PARSER D'OPTIONS — getopts
+# ============================================================
+parse_options() {
+    # a = analyse history
+    # f = fork
+    # h = help
+    # l = log dir (prend un argument)
+    # r = restore
+    # s = subshell
+    # t = thread
+    while getopts ":hfstral:" opt; do
+        case $opt in
+            h)
+                show_help
+                exit 0
+                ;;
+            f)
+                USE_FORK=true
+                ;;
+            t)
+                USE_THREAD=true
+                ;;
+            s)
+                USE_SUBSHELL=true
+                ;;
+            l)
+                LOG_DIR="$OPTARG"
+                LOG_FILE="${LOG_DIR}/history.log"
+                mkdir -p "$LOG_DIR" 2>/dev/null || {
+                    echo -e "${RED}[ERREUR]${NC} Impossible de créer $LOG_DIR" >&2
+                    exit $ERR_LOG_DIR
+                }
+                ;;
+            r)
+                restore_defaults
+                ;;
+            a)
+                init_log
+                log "INFOS" "=== Démarrage de ${PROG_NAME} ==="
+                run_analyze_history
+                ;;
+            :)
+                handle_error $ERR_MISSING_PARAM \
+                    "L'option -$OPTARG requiert un argument (ex: -l /mon/dossier)"
+                ;;
+            \?)
+                handle_error $ERR_UNKNOWN_OPT "Option inconnue : -$OPTARG"
+                ;;
+        esac
+    done
+
+    shift $((OPTIND - 1))
+    CMD="$*"
+}
+
+# ============================================================
+#  MODES D'EXÉCUTION
+# ============================================================
+
+run_normal() {
+    local cmd="$1"
+    log "INFOS" "Mode : exécution normale"
+    source "${SCRIPT_DIR}/detect.sh"
+    analyze_command "$cmd"
+}
+
+run_fork() {
+    local cmd="$1"
+    log "INFOS" "Mode : fork (processus fils)"
+    check_binaries
+    "${SCRIPT_DIR}/fork_exec" "$cmd"
+    local exit_code=$?
+    if [[ $exit_code -eq 0 ]]; then
+        log "INFOS" "Fork terminé avec succès (code : $exit_code)"
+    else
+        log "ERROR" "Fork terminé avec erreur (code : $exit_code)"
+    fi
+}
+
+run_thread() {
+    local cmd="$1"
+    log "INFOS" "Mode : thread (exécution parallèle)"
+    check_binaries
+    "${SCRIPT_DIR}/thread_exec" "$cmd"
+    local exit_code=$?
+    if [[ $exit_code -eq 0 ]]; then
+        log "INFOS" "Thread terminé avec succès (code : $exit_code)"
+    else
+        log "ERROR" "Thread terminé avec erreur (code : $exit_code)"
+    fi
+}
+
+run_subshell() {
+    local cmd="$1"
+    log "INFOS" "Mode : subshell (environnement isolé)"
+    (
+        source "${SCRIPT_DIR}/detect.sh"
+        analyze_command "$cmd"
+    )
+    log "INFOS" "Subshell terminé (code : $?)"
+}
+
+# ============================================================
+#  DISPATCH
+# ============================================================
+dispatch() {
+    local cmd="$1"
+
+    if [[ -z "$cmd" ]]; then
+        handle_error $ERR_MISSING_PARAM \
+            "Une commande est obligatoire. Exemple : ${PROG_NAME} \"ls -la\""
+    fi
+
+    log "INFOS" "Commande reçue : $cmd"
+    log "INFOS" "PID du processus courant : $$"
+
+    if   $USE_FORK;     then run_fork "$cmd"
+    elif $USE_THREAD;   then run_thread "$cmd"
+    elif $USE_SUBSHELL; then run_subshell "$cmd"
+    else                     run_normal "$cmd"
+    fi
+}
+
+# ============================================================
+#  POINT D'ENTRÉE
+# ============================================================
+main() {
+    if [[ $# -eq 0 ]]; then
+        handle_error $ERR_MISSING_PARAM "Aucun argument fourni"
+    fi
+
+    init_log
+    log "INFOS" "=== Démarrage de ${PROG_NAME} ==="
+    parse_options "$@"
+    dispatch "$CMD"
+    log "INFOS" "=== Fin de ${PROG_NAME} ==="
+}
+
+main "$@"
